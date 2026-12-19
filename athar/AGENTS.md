@@ -8,8 +8,7 @@ GitHub comments, and other presentation concerns.
 
 - `engine.py` orchestrates the pipeline. `diff_files()` builds one
   `SignatureBundle` per input, enforces same-schema comparison, runs the
-  matcher, and assembles the report. Its in-process bundle cache is keyed by
-  path, mtime, and size.
+  matcher, and assembles the report. Cache by path and file stamp. Use the bundle's extraction-time digest and size for audit metadata, since the source path may have changed or disappeared.
 - Same-schema enforcement raises `SchemaMismatchError` (a `ValueError`
   subclass carrying `old_schema`/`new_schema`). The engine never translates
   between IFC2X3 and IFC4, so a cross-schema pair is surfaced as a clear
@@ -27,6 +26,7 @@ GitHub comments, and other presentation concerns.
   policy signals only. Exit `2` is policy violation; exit `1` is execution or
   configuration error. Policy normalization rejects unknown keys, malformed
   values and unknown IFC classes before diffing; class rules include subtypes.
+  Match either side of a reclassification once per rule. Apply the stricter of the two resolved placement limits; a changed placement without a measurable delta is an error when a limit applies. Pair property moves only when normalized values and units agree.
   `forbid_aspect_changes` takes the aspects `geometry`, `data`, `topology`,
   `placement`, `relations` and `class`. Property-level gates
   (`forbid_property_removal`,

@@ -215,8 +215,11 @@ Example policy:
 Policies are validated before diffing. Unknown keys, malformed values, negative
 limits, unknown aspects/scopes, and misspelled IFC classes are errors. Classes
 are case-insensitive, normalized to report classes, and include subtypes;
-`IfcWallStandardCase` rules apply to `IfcWall`. For placement limits the nearest
-class override wins over a supertype or global limit.
+`IfcWallStandardCase` rules apply to `IfcWall`. A reclassified entity counts
+once per applicable rule, whether its old or new class matches. For placement
+limits the nearest class override wins on each side, then the stricter limit
+applies. If placement changed and the report cannot measure the displacement,
+an applicable distance limit produces an error (exit `1`).
 
 The gate requires an Athar report header, supported schema, four complete sections,
 and consistent counts. Missing detail needed by a rule is an error, not a pass.
@@ -227,7 +230,7 @@ diff different schemas; `forbid_schema_change` is not a policy key.
 of classes. It checks matched entities across all psets and occurrence/type
 origins, on the effective value of each key (the occurrence's when it defines
 the key, the type's otherwise). Changed effective values, removals, and
-remove/add pairs with different values violate it; equal-value moves are
+remove/add pairs with different values or units violate it; moves with the same normalized value and unit are
 allowed, and so are a value moving between occurrence and type unchanged and a
 type value changing under an occurrence override. A duplicated key's effective
 value is the sorted list of its distinct values, and a duplicated key that

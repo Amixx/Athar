@@ -460,9 +460,12 @@ def _check_class_limits(report: dict[str, Any], policy: dict[str, Any], violatio
     schema = _report_schema(report)
     for section in ("added", "deleted", "modified"):
         key = f"max_{section}_by_class"
-        refs = [_entity_ref(item, section) for item in report[section]] if key in policy else []
         for class_name, limit in policy.get(key, {}).items():
-            matching = [ref for ref in refs if class_name in _lineage(schema, ref["class"])]
+            matching = [
+                _entity_ref(item, section) for item in report[section]
+                if (_class_matches([class_name], report, item) if section == "modified"
+                    else class_name in _lineage(schema, item["class"]))
+            ]
             _append_limit_violation(
                 violations, f"{section}_class_limit", key, matching, limit, class_name=class_name
             )
@@ -481,7 +484,7 @@ def _check_site_placement(report: dict[str, Any], policy: dict[str, Any], violat
     affected = [
         _modified_entity_ref(item)
         for item in report["modified"]
-        if _modified_class(item) == "IfcSite" and item["aspects"]["placement"] == "changed"
+        if _class_matches(["IfcSite"], report, item) and item["aspects"]["placement"] == "changed"
     ]
     if affected:
         violations.append(
@@ -517,14 +520,22 @@ def _check_placement_limits(report: dict[str, Any], policy: dict[str, Any], viol
     schema = _report_schema(report)
     offenders: list[dict[str, Any]] = []
     for item in report["modified"]:
-        delta = item["aspects"]["placement_delta_mm"]
-        if delta is None:
+        if item["aspects"]["placement"] != "changed":
             continue
-        norm = math.hypot(*delta)
-        lineage = _lineage(schema, _modified_class(item))
-        limit = next((class_limits[name] for name in lineage if name in class_limits), global_limit)
+        limits = [
+            next((class_limits[name] for name in lineage if name in class_limits), global_limit)
+            for lineage in _modified_lineages(schema, item)
+        ]
+        limit = min((value for value in limits if value is not None), default=None)
         if limit is None:
             continue
+        delta = item["aspects"]["placement_delta_mm"]
+        if delta is None:
+            raise ValueError(
+                f"Cannot check placement limit for #{item['new']['step_id']}: "
+                "placement changed but placement_delta_mm is unavailable"
+            )
+        norm = math.hypot(*delta)
         if norm > limit:
             offender = _modified_entity_ref(item)
             offender["placement_delta_mm"] = round(norm, 3)
@@ -718,7 +729,10 @@ def _unpaired_moves(
     added = [entry for entry in deltas.get("added", []) if entry["name"] == prop_name]
     unpaired_removed = []
     for entry in removed:
-        match = next((i for i, candidate in enumerate(added) if candidate["new_value"] == entry["old_value"]), None)
+        match = next((
+            i for i, candidate in enumerate(added)
+            if candidate["new_value"] == entry["old_value"] and candidate.get("unit") == entry.get("unit")
+        ), None)
         if match is None:
             unpaired_removed.append(entry)
         else:
@@ -740,8 +754,10 @@ def _report_schema(report: dict[str, Any]) -> str:
     return report["schemas"]["new"]
 
 
-def _modified_class(item: dict[str, Any]) -> str:
-    return item["new"]["class"]
+def _modified_lineages(schema: str, item: dict[str, Any]):
+    yield _lineage(schema, item["new"]["class"])
+    if item["old"]["class"] != item["new"]["class"]:
+        yield _lineage(schema, item["old"]["class"])
 
 
 def _modified_entity_ref(item: dict[str, Any]) -> dict[str, Any]:
@@ -751,7 +767,7 @@ def _modified_entity_ref(item: dict[str, Any]) -> dict[str, Any]:
 def _class_matches(classes: str | list[str], report: dict[str, Any], item: dict[str, Any]) -> bool:
     if classes == "*":
         return True
-    return any(name in classes for name in _lineage(_report_schema(report), _modified_class(item)))
+    return any(name in classes for lineage in _modified_lineages(_report_schema(report), item) for name in lineage)
 
 
 def _append_limit_violation(

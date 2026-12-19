@@ -65,6 +65,32 @@ def test_check_reports_site_and_placement_policy_violations():
     assert result["violations"][1]["affected"][0]["placement_delta_mm"] == 250.0
 
 
+def test_unmeasurable_placement_only_errors_for_an_applicable_limit():
+    report = _report()
+    wall, site = report["modified"]
+    wall["aspects"]["placement_delta_mm"] = None  # unchanged
+    site["aspects"]["placement_delta_mm"] = None  # changed
+    assert evaluate_report(report, {"max_placement_delta_mm_by_class": {"IfcWall": 0}})["ok"]
+    with pytest.raises(ValueError, match="placement_delta_mm is unavailable"):
+        evaluate_report(report, {"max_placement_delta_mm": 0})
+    with pytest.raises(ValueError, match="placement_delta_mm is unavailable"):
+        evaluate_report(report, {"max_placement_delta_mm_by_class": {"IfcSite": 10}})
+
+
+def test_reclassified_site_keeps_old_protections_and_stricter_limit():
+    report = _report()
+    site = report["modified"][1]
+    site["new"]["class"] = "IfcBuilding"
+    site["aspects"].update({"class": "changed", "data": "changed"})
+    result = evaluate_report(report, resolve_policy("georeferencing"))
+    assert {v["code"] for v in result["violations"]} == {
+        "site_placement_changed", "placement_delta_limit", "aspect_change_forbidden",
+    }
+    for limits in ({"IfcSite": 100, "IfcBuilding": 300}, {"IfcSite": 300, "IfcBuilding": 100}):
+        [violation] = evaluate_report(report, {"max_placement_delta_mm_by_class": limits})["violations"]
+        assert violation["affected"][0]["limit"] == 100
+
+
 def test_check_reports_forbidden_aspect_changes():
     result = evaluate_report(
         _report(),
@@ -289,6 +315,21 @@ def _report_with_property_deltas() -> dict:
         ],
         "unchanged": [],
     }
+
+
+def test_property_moves_require_matching_units():
+    report = _report()
+    prop = {"name": "Size", "inherited": False, "unit": "m"}
+    moved = {**prop, "pset": "B", "new_value": 1}
+    report["modified"][0]["property_deltas"] = {
+        "removed": [{**prop, "pset": "A", "old_value": 1}], "added": [moved],
+    }
+    policy = {"forbid_property_value_change": {"Size": "*"}, "forbid_property_addition": {"Size": "*"}}
+    assert evaluate_report(report, policy)["ok"]
+    moved["unit"] = "m2"
+    assert [v["code"] for v in evaluate_report(report, policy)["violations"]] == [
+        "property_value_changed", "property_added",
+    ]
 
 
 def test_check_flags_removed_properties():
@@ -827,6 +868,9 @@ def test_policy_forbidding_class_fails_on_a_reclassified_element(tmp_path):
     assert violation["aspect"] == "class"
     assert [ref["class"] for ref in violation["affected"]] == ["IfcBuildingElementProxy"]
     assert evaluate_report(report, {"forbid_aspect_changes": {"relations": "*"}})["ok"] is True
+    for name in ("IfcWall", "IfcBuildingElementProxy"):
+        assert not evaluate_report(report, {"forbid_aspect_changes": {"class": name}})["ok"]
+        assert not evaluate_report(report, {"max_modified_by_class": {name: 0}})["ok"]
 
 
 def _building_with_address(model):
