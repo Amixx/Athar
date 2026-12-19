@@ -48,12 +48,12 @@ sequential `id` (`evt-000001`), `model_key`, `at` (UTC), and `actor`:
 - `review` — diff a candidate against the **current** baseline and evaluate the
   optional policy. Records both artifacts, the diff stats summary, the
   `evaluate_report` verdict, and `verdict` = `pass|fail`. A review **does not**
-  promote; it only records. The candidate is ingested into `artifacts/` at
-  review time so the verdict is reproducible and approval is a pointer flip.
+  promote; it only records. Diff the stored candidate snapshot so approval promotes the exact bytes reviewed.
 - `approval` — promote a prior review's candidate to the new baseline. Carries
   `review_id`, approver, and note. Updates the baseline pointer.
 - `rejection` — reject a prior review's candidate. References `review_id`;
   leaves the baseline pointer unchanged.
+- Accept one decision per review. Approval requires the reviewed baseline digest to match the current one. Hold the project lock across validation, event ID allocation, append and pointer replacement.
 
 ## Determinism
 

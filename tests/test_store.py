@@ -13,6 +13,8 @@ from __future__ import annotations
 
 import itertools
 import re
+from concurrent.futures import ThreadPoolExecutor
+from threading import Barrier
 
 import ifcopenshell
 import pytest
@@ -21,6 +23,7 @@ from athar.bottom.parser import IfcParseError
 from athar_store.cli import build_store_parser, run_store
 from athar_store import (
     BaselineStore,
+    StoreError,
     UnknownBaselineError,
     UnknownReviewError,
 )
@@ -153,6 +156,39 @@ def test_reject_leaves_baseline_untouched(store, models):
     rejection = store.reject("acme", "architecture", review["id"], actor="carol", note="nope")
     assert rejection["event"] == "rejection"
     assert store.current_baseline("acme", "architecture")["artifact"]["sha256"] == before
+    with pytest.raises(StoreError, match="already has a decision"):
+        store.approve("acme", "architecture", review["id"], actor="dave")
+    assert store.history("acme")[-1] == rejection
+
+
+def test_approval_requires_review_against_current_baseline(store, models):
+    store.set_baseline("acme", "arch", models["baseline"], actor="alice")
+    first = store.review("acme", "arch", models["added"], actor="bob")
+    stale = store.review("acme", "arch", models["same"], actor="carol")
+    approval = store.approve("acme", "arch", first["id"], actor="alice")
+    with pytest.raises(StoreError, match="Baseline changed"):
+        store.approve("acme", "arch", stale["id"], actor="alice")
+    assert store.history("acme")[-1] == approval
+    assert store.current_baseline("acme", "arch")["artifact"] == first["candidate_artifact"]
+    fresh = store.review("acme", "arch", models["same"], actor="carol")
+    store.approve("acme", "arch", fresh["id"], actor="alice")
+
+
+def test_concurrent_decisions_share_one_project_sequence(store, models):
+    for key in ("arch", "structure"):
+        store.set_baseline("acme", key, models["baseline"], actor="alice")
+    reviews = [store.review("acme", key, models["added"], actor="bob")
+               for key in ("arch", "structure") * 4]
+    ready = Barrier(len(reviews))
+
+    def decide(review):
+        writer = BaselineStore(store.root)
+        ready.wait(timeout=10)
+        writer.reject("acme", review["model_key"], review["id"], actor="carol")
+
+    with ThreadPoolExecutor(max_workers=len(reviews)) as pool:
+        list(pool.map(decide, reviews))
+    assert [e["id"] for e in store.history("acme")] == [f"evt-{n:06d}" for n in range(1, 19)]
 
 
 def test_history_is_append_only_and_filterable(store, models):

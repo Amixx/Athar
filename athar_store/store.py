@@ -16,6 +16,8 @@ import json
 import os
 import re
 import shutil
+import tempfile
+from contextlib import contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any, Callable
@@ -64,6 +66,23 @@ def _file_sha256(path: str | Path) -> str:
         for chunk in iter(lambda: handle.read(1024 * 1024), b""):
             digest.update(chunk)
     return digest.hexdigest()
+
+
+@contextmanager
+def _project_lock(directory: Path):
+    """Serialize project writers across processes. Closing the file releases the lock."""
+    directory.mkdir(parents=True, exist_ok=True)
+    with (directory / ".lock").open("a+b") as handle:
+        if os.name == "nt":
+            import msvcrt
+
+            handle.seek(0)
+            msvcrt.locking(handle.fileno(), msvcrt.LK_LOCK, 1)
+        else:
+            import fcntl
+
+            fcntl.flock(handle, fcntl.LOCK_EX)
+        yield
 
 
 class BaselineStore:
@@ -125,7 +144,7 @@ class BaselineStore:
         _validate_id(model_key, "model_key")
         self.init_project(project_id)
         artifact = self._ingest_artifact(project_id, ifc_path)
-        event = self._append_event(
+        return self._append_event(
             project_id,
             {
                 "event": "baseline_set",
@@ -135,16 +154,6 @@ class BaselineStore:
                 "note": note,
             },
         )
-        self._write_baseline_pointer(
-            project_id,
-            model_key,
-            artifact=artifact,
-            approved_by=actor,
-            approved_at=event["at"],
-            approval_event_id=event["id"],
-            established_event_id=event["id"],
-        )
-        return event
 
     def current_baseline(self, project_id: str, model_key: str) -> dict[str, Any] | None:
         """Return the accepted-version pointer, or None if unset."""
@@ -180,9 +189,10 @@ class BaselineStore:
         baseline_artifact = baseline["artifact"]
         baseline_path = self._artifact_path(project_id, baseline_artifact["sha256"])
 
-        report = diff_files(str(baseline_path), str(candidate_path))
-        check = evaluate_report(report, policy or {})
         candidate_artifact = self._ingest_artifact(project_id, candidate_path)
+        snapshot = self._artifact_path(project_id, candidate_artifact["sha256"])
+        report = diff_files(str(baseline_path), str(snapshot))
+        check = evaluate_report(report, policy or {})
 
         event = self._append_event(
             project_id,
@@ -213,29 +223,16 @@ class BaselineStore:
         note: str | None = None,
     ) -> dict[str, Any]:
         """Promote a reviewed candidate to the new accepted baseline."""
-        review = self._find_event(project_id, model_key, review_id, "review")
-        artifact = review["candidate_artifact"]
-        event = self._append_event(
+        return self._append_event(
             project_id,
             {
                 "event": "approval",
                 "model_key": model_key,
                 "actor": actor,
                 "review_id": review_id,
-                "artifact": artifact,
                 "note": note,
             },
         )
-        self._write_baseline_pointer(
-            project_id,
-            model_key,
-            artifact=artifact,
-            approved_by=actor,
-            approved_at=event["at"],
-            approval_event_id=event["id"],
-            established_event_id=event["id"],
-        )
-        return event
 
     def reject(
         self,
@@ -247,7 +244,6 @@ class BaselineStore:
         note: str | None = None,
     ) -> dict[str, Any]:
         """Record rejection of a reviewed candidate; baseline is unchanged."""
-        review = self._find_event(project_id, model_key, review_id, "review")
         return self._append_event(
             project_id,
             {
@@ -255,7 +251,6 @@ class BaselineStore:
                 "model_key": model_key,
                 "actor": actor,
                 "review_id": review_id,
-                "artifact": review["candidate_artifact"],
                 "note": note,
             },
         )
@@ -300,63 +295,53 @@ class BaselineStore:
         src = Path(ifc_path)
         if not src.is_file():
             raise StoreError(f"IFC file not found: {ifc_path}")
-        schema = open_ifc(str(src)).schema
-        sha256 = _file_sha256(src)
-        dest = self._artifact_path(project_id, sha256)
-        dest.parent.mkdir(parents=True, exist_ok=True)
-        if not dest.exists():  # content-addressed: identical bytes ingest once
-            shutil.copyfile(src, dest)
+        with tempfile.TemporaryDirectory(dir=self._project_dir(project_id)) as tmp:
+            snapshot = Path(tmp) / src.name
+            shutil.copyfile(src, snapshot)
+            schema = open_ifc(str(snapshot)).schema
+            sha256 = _file_sha256(snapshot)
+            dest = self._artifact_path(project_id, sha256)
+            if not dest.exists():
+                os.replace(snapshot, dest)
         return {
             "sha256": sha256,
             "schema": schema,
-            "size_bytes": src.stat().st_size,
+            "size_bytes": dest.stat().st_size,
         }
 
     def _append_event(self, project_id: str, payload: dict[str, Any]) -> dict[str, Any]:
-        self.init_project(project_id)
-        seq = len(self.history(project_id)) + 1
-        event = {"id": f"evt-{seq:06d}", "at": self._clock()}
-        event.update(payload)
-        # Stable key order keeps the on-disk log diff-friendly.
-        ordered = {"id": event["id"], "event": event["event"], "at": event["at"]}
-        ordered.update({k: v for k, v in event.items() if k not in ordered})
-        with open(self._history_path(project_id), "a", encoding="utf-8") as handle:
-            handle.write(json.dumps(ordered, sort_keys=True) + "\n")
-        return ordered
+        model_key = _validate_id(payload["model_key"], "model_key")
+        with _project_lock(self._project_dir(project_id)):
+            history = self.history(project_id)
+            if payload["event"] in ("approval", "rejection"):
+                review_id = payload["review_id"]
+                review = next((e for e in history if e["id"] == review_id), None)
+                if not review or review["event"] != "review" or review["model_key"] != model_key:
+                    raise UnknownReviewError(f"No review {review_id} for {project_id}/{model_key}.")
+                if any(e.get("review_id") == review_id for e in history):
+                    raise StoreError(f"Review {review_id} already has a decision.")
+                if payload["event"] == "approval":
+                    head = self.current_baseline(project_id, model_key)
+                    if not head or head["artifact"]["sha256"] != review["baseline_artifact"]["sha256"]:
+                        raise StoreError(f"Baseline changed since {review_id}; review the candidate again.")
+                payload["artifact"] = review["candidate_artifact"]
 
-    def _find_event(
-        self, project_id: str, model_key: str, event_id: str, expected: str
-    ) -> dict[str, Any]:
-        _validate_id(model_key, "model_key")
-        for event in self.history(project_id, model_key):
-            if event.get("id") == event_id:
-                if event.get("event") != expected:
-                    raise UnknownReviewError(
-                        f"Event {event_id} is a {event.get('event')}, not a {expected}."
-                    )
-                return event
-        raise UnknownReviewError(
-            f"No {expected} {event_id} for {project_id}/{model_key}."
-        )
+            event = {"id": f"evt-{len(history) + 1:06d}", "at": self._clock(), **payload}
+            with open(self._history_path(project_id), "a", encoding="utf-8") as handle:
+                handle.write(json.dumps(event, sort_keys=True) + "\n")
+            if event["event"] in ("baseline_set", "approval"):
+                self._write_baseline_pointer(project_id, event)
+            return event
 
-    def _write_baseline_pointer(
-        self,
-        project_id: str,
-        model_key: str,
-        *,
-        artifact: dict[str, Any],
-        approved_by: str,
-        approved_at: str,
-        approval_event_id: str,
-        established_event_id: str,
-    ) -> None:
+    def _write_baseline_pointer(self, project_id: str, event: dict[str, Any]) -> None:
+        model_key = event["model_key"]
         pointer = {
             "model_key": model_key,
-            "artifact": artifact,
-            "approved_by": approved_by,
-            "approved_at": approved_at,
-            "approval_event_id": approval_event_id,
-            "established_event_id": established_event_id,
+            "artifact": event["artifact"],
+            "approved_by": event["actor"],
+            "approved_at": event["at"],
+            "approval_event_id": event["id"],
+            "established_event_id": event["id"],
         }
         path = self._baseline_path(project_id, model_key)
         path.parent.mkdir(parents=True, exist_ok=True)
@@ -383,6 +368,7 @@ def _read_json(path: Path) -> dict[str, Any]:
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
-    with open(path, "w", encoding="utf-8") as handle:
-        json.dump(payload, handle, indent=2, sort_keys=True)
-        handle.write("\n")
+    with tempfile.TemporaryDirectory(dir=path.parent) as tmp:
+        staged = Path(tmp) / path.name
+        staged.write_text(json.dumps(payload, indent=2, sort_keys=True) + "\n", encoding="utf-8")
+        os.replace(staged, path)
