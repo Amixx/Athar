@@ -19,7 +19,7 @@ from athar.bottom.signatures import build_signature_bundle
 from athar.bottom.types import SignatureBundle
 from athar.engine import package_version
 
-CACHE_FORMAT_VERSION = 2
+CACHE_FORMAT_VERSION = 3
 
 
 @dataclass(frozen=True)
@@ -68,6 +68,7 @@ def load_or_build_bundle(
 
     cached = _read_entry(entry_path)
     if cached is not None:
+        cached.filepath = str(source_path)
         return CacheResult(bundle=cached, key=cache_key, hit=True, path=entry_path)
 
     if lfs_oid is not None:
@@ -75,6 +76,7 @@ def load_or_build_bundle(
             smudged = Path(tmp) / source_path.name
             _smudge_lfs_pointer(source_path, smudged, expected_sha256=lfs_oid)
             bundle = build_signature_bundle(str(smudged))
+            bundle.filepath = str(source_path)
     else:
         bundle = build_signature_bundle(str(source_path))
     _write_entry(entry_path, bundle, cache_key)

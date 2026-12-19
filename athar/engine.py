@@ -2,7 +2,6 @@
 
 from __future__ import annotations
 
-import hashlib
 import json
 import os
 from collections import Counter
@@ -11,12 +10,12 @@ from importlib import metadata
 from typing import Iterator
 
 from athar.bottom.constants import CANON_VERSION
-from athar.bottom.signatures import build_signature_bundle
+from athar.bottom.signatures import build_signature_bundle, file_stamp
 from athar.bottom.types import SignatureBundle
 from athar.delta.report import build_delta_report
 from athar.matcher.core import match_signatures
 
-_BUNDLE_CACHE: dict[tuple[str, int, int], object] = {}
+_BUNDLE_CACHE: dict[tuple[str, tuple[int, ...]], SignatureBundle] = {}
 
 
 class SchemaMismatchError(ValueError):
@@ -164,8 +163,7 @@ def _guid_collision_count(signatures) -> int:
 
 
 def _load_bundle(path: str):
-    stat = os.stat(path)
-    key = (path, stat.st_mtime_ns, stat.st_size)
+    key = (path, file_stamp(path))
     cached = _BUNDLE_CACHE.get(key)
     if cached is not None:
         return cached
@@ -211,21 +209,10 @@ def _input_metadata(bundle: SignatureBundle) -> dict:
         "path": bundle.filepath,
         "schema": bundle.schema,
     }
-    try:
-        stat = os.stat(bundle.filepath)
-    except OSError:
-        return metadata
-    metadata["size_bytes"] = stat.st_size
-    metadata["sha256"] = _file_sha256(bundle.filepath)
+    if bundle.sha256 is not None:
+        metadata["size_bytes"] = bundle.size_bytes
+        metadata["sha256"] = bundle.sha256
     return metadata
-
-
-def _file_sha256(path: str) -> str:
-    digest = hashlib.sha256()
-    with open(path, "rb") as handle:
-        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
-            digest.update(chunk)
-    return digest.hexdigest()
 
 
 def package_version() -> str:

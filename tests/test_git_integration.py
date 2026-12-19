@@ -1,5 +1,6 @@
 from __future__ import annotations
 
+import hashlib
 import os
 import pickle
 import re
@@ -19,6 +20,7 @@ import athar_git.cli as cli_mod
 import athar_git.pr_bot as pr_bot
 from athar.bottom.constants import CANON_VERSION
 from athar.bottom.types import Coverage, ParseDiagnostics, SignatureBundle
+from athar.engine import diff_bundles
 from athar_git.render import render_markdown_report, render_text_report
 from tests.test_report_semantics import diff, guid, raise_building, reclassify
 
@@ -309,6 +311,23 @@ def test_persistent_cache_reuses_blob_key(tmp_path, monkeypatch):
     assert second.hit is True
     assert calls == [str(source)]
     assert first.path == second.path
+
+
+def test_cached_audit_uses_requested_path_and_original_bytes(tmp_path):
+    content = TINY_IFC.read_bytes()
+    a, b = tmp_path / "a.ifc", tmp_path / "b.ifc"
+    a.write_bytes(content)
+    b.write_bytes(content)
+    first = cache_mod.load_or_build_bundle(a, cache_dir=tmp_path / "cache")
+    a.write_bytes(b"replacement")
+    second = cache_mod.load_or_build_bundle(b, cache_dir=tmp_path / "cache")
+    assert second.hit
+    b.unlink()
+    inputs = diff_bundles(first.bundle, second.bundle)["audit"]["inputs"]
+    for side, path in (("old", a), ("new", b)):
+        assert inputs[side]["path"] == str(path)
+        assert inputs[side]["size_bytes"] == len(content)
+        assert inputs[side]["sha256"] == hashlib.sha256(content).hexdigest()
 
 
 def test_cache_entries_are_keyed_to_the_installed_distribution_version(tmp_path):
@@ -774,7 +793,7 @@ def test_cached_lfs_pointer_diffs_without_smudging(tmp_path, monkeypatch):
 
 def test_lfs_pointer_miss_smudges_and_verifies(tmp_path, monkeypatch):
     content = b"ISO-10303-21;\nENDSEC;\n"
-    oid = __import__("hashlib").sha256(content).hexdigest()
+    oid = hashlib.sha256(content).hexdigest()
     pointer = tmp_path / "pointer.ifc"
     pointer.write_text(_LFS_POINTER_TEXT.format(oid=oid), encoding="utf-8")
 
@@ -793,4 +812,5 @@ def test_lfs_pointer_miss_smudges_and_verifies(tmp_path, monkeypatch):
     result = cache_mod.load_or_build_bundle(pointer, cache_dir=tmp_path / "cache")
     assert result.hit is False
     assert result.key == f"sha256-{oid}"
+    assert result.bundle.filepath == str(pointer)
     assert built == [content]

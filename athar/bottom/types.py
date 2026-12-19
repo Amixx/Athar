@@ -143,3 +143,5 @@ class SignatureBundle:
     property_index: dict[int, list[PropertyEntry]] | None = None
     orphan_property_sets: tuple[OrphanPropertySet, ...] = ()
     related_entities: dict[int, RelatedEntity] = field(default_factory=dict)
+    size_bytes: int | None = None
+    sha256: str | None = None

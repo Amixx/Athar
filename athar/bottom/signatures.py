@@ -9,6 +9,9 @@ unit factors and raw property values.
 
 from __future__ import annotations
 
+import hashlib
+import os
+
 from ._native import native
 from .constants import CANON_VERSION
 from .types import (
@@ -21,6 +24,11 @@ from .types import (
 )
 
 
+def file_stamp(filepath: str) -> tuple[int, int, int, int, int]:
+    stat = os.stat(filepath)
+    return stat.st_dev, stat.st_ino, stat.st_mtime_ns, stat.st_ctime_ns, stat.st_size
+
+
 def build_signature_bundle(filepath: str) -> SignatureBundle:
     """Run bottom-layer extraction and return first-class signatures."""
     native_mod = native()
@@ -29,7 +37,17 @@ def build_signature_bundle(filepath: str) -> SignatureBundle:
             "The native extension `athar_native` is required but is not built. "
             "Build it with `make native-build`."
         )
-    return _build_signature_bundle_native(filepath, native_mod)
+    stamp = file_stamp(filepath)
+    bundle = _build_signature_bundle_native(filepath, native_mod)
+    digest = hashlib.sha256()
+    with open(filepath, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1024 * 1024), b""):
+            digest.update(chunk)
+        bundle.size_bytes = handle.tell()
+    if file_stamp(filepath) != stamp:
+        raise OSError(f"Input changed during signature extraction: {filepath}")
+    bundle.sha256 = digest.hexdigest()
+    return bundle
 
 
 def _build_signature_bundle_native(filepath: str, native_mod) -> SignatureBundle:
